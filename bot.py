@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
 """
-PolyBot v13 — Recalibrated + Safety Systems
+PolyBot v14 — CLOB V2 Upgrade + Optimized Strategy
+
+Upgraded to Polymarket CLOB V2 SDK (py-clob-client-v2).
+Key V2 changes:
+  - Uses py_clob_client_v2 with OrderArgs + PartialCreateOrderOptions
+  - Supports deposit wallets (POLY_1271, signature_type=3) for new API users
+  - Existing Safe/Proxy users continue working with signature_type=1 or 2
+  - pUSD collateral (backed by USDC, same 6 decimal precision)
 
 Strategy:
-  - Brownian motion model with vol=0.12 (recalibrated from 0.08)
-  - Entry gate: model confidence >= 80%, market price <= true_prob * 0.85
-  - Position sizing: quarter-Kelly, $5–$25 per trade
+  - Brownian motion model with adaptive volatility (EMA)
+  - Entry gate: model confidence >= 78%, min edge 4%
+  - Position sizing: 1/5-Kelly with bankroll-proportional cap
   - Exit: hold all positions to resolution — no stops, no take-profit
 
 Safety systems:
-  1. CLOB health check: get_ok() before every trade; 3 consecutive
-     failures halt trading and send Telegram alert. Auto-recovers
-     when API comes back at next window boundary.
-  2. Daily loss limit: if session P&L <= -DAILY_LOSS_LIMIT, halt trading.
-  3. Balance-verified buys: snapshot USDC before/after; ghost fills
-     caught even when API throws. Never cancels on timeout — returns
-     UNVERIFIED_BUY for pending detection at next window boundary.
-  4. Pending buy safety net: if buy unverified, check balance at next
-     window boundary; retroactively track as filled if balance dropped.
-  5. Window-boundary balance sync: real USDC balance overwrites internal
-     tracking every 5 minutes. Corrects any accumulated drift.
-  6. Minimum notional guard: skip sells below $5 notional; hold to
-     resolution instead of hitting Polymarket's minimum-size rejection.
+  1. CLOB health check before every trade; 3 failures halt trading.
+  2. Daily loss limit halts if session P&L <= -DAILY_LOSS_LIMIT.
+  3. Balance-verified buys with ghost fill detection.
+  4. Pending buy safety net at window boundary.
+  5. Window-boundary pUSD balance sync every 5 minutes.
+  6. Minimum notional guard (holds to resolution if < $5).
 """
 
 import os
@@ -76,9 +76,16 @@ class PolyBot:
         self._vol_fallback = 0.12  # used until enough windows accumulate
 
         self.price_feed = BinancePriceFeed()
+
+        # V2: Executor now takes funder_address and signature_type
+        # Signature types: 0=EOA, 1=POLY_PROXY, 2=GNOSIS_SAFE, 3=POLY_1271
+        funder = os.getenv("FUNDER_ADDRESS", "") or os.getenv("SAFE_ADDRESS", "")
+        sig_type = int(os.getenv("SIGNATURE_TYPE", "2" if funder else "0"))
+
         self.executor = Executor(
             private_key=os.getenv("PRIVATE_KEY", ""),
-            safe_address=os.getenv("SAFE_ADDRESS", ""),
+            funder_address=funder,
+            signature_type=sig_type,
             dry_run=self.dry_run,
         )
         self.telegram = TelegramNotifier()

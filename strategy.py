@@ -1,15 +1,15 @@
-"""Strategy engine for the oracle lag scalper.
+"""Strategy engine — Optimized for live trading with CLOB V2.
 
-Features:
-- Brownian motion probability estimation
-- Kelly criterion position sizing (quarter-Kelly default)
-- Hourly stats tracking for Telegram summaries
+Key improvements: adaptive volatility (EMA), momentum adjustment,
+time decay near resolution, bankroll-proportional Kelly cap,
+and configurable aggression presets.
 """
 
 import time
 import math
 from dataclasses import dataclass, field
 from typing import Optional
+from collections import deque
 
 
 @dataclass
@@ -26,21 +26,29 @@ class TradeSignal:
 
 @dataclass
 class StrategyConfig:
-    min_edge: float = 0.05          # Minimum edge (prob - price) — must be meaningful
-    min_prob: float = 0.80          # Minimum model probability to consider entry
+    min_edge: float = 0.04
+    min_prob: float = 0.78
     entry_window_start: int = 240
-    entry_window_end: int = 10
-    max_price: float = 0.90
-    min_price: float = 0.50
-    min_btc_delta: float = 0.06     # minimum |btc_delta_pct| — below this the oracle and Binance can disagree
-    kelly_fraction: float = 0.25    # Quarter-Kelly (conservative)
-    min_bet: float = 5.0            # Polymarket minimum notional
-    max_bet: float = 25.0           # Hard cap per trade
+    entry_window_end: int = 8
+    max_price: float = 0.92
+    min_price: float = 0.45
+    min_btc_delta: float = 0.05
+    kelly_fraction: float = 0.20
+    min_bet: float = 5.0
+    max_bet: float = 30.0
+    max_bet_pct: float = 0.10
+    vol_default: float = 0.12
+    vol_floor: float = 0.04
+    vol_cap: float = 0.35
+    vol_ema_alpha: float = 0.3
+    momentum_boost: float = 0.02
+    anti_momentum_penalty: float = 0.03
+    time_decay_start: float = 120
+    time_decay_factor: float = 0.5
 
 
 @dataclass
 class HourlyStats:
-    """Tracks metrics for the current hour. Resets every hour."""
     hour_start: float = 0.0
     trades: int = 0
     wins: int = 0
@@ -78,6 +86,7 @@ class HourlyStats:
         self.deltas.append(delta)
 
     def record_result(self, profit: float, won: bool):
+        (self.wins if won else self.losses)
         if won:
             self.wins += 1
         else:
@@ -92,35 +101,23 @@ class HourlyStats:
 
     def reset(self):
         self.hour_start = time.time()
-        self.trades = 0
-        self.wins = 0
-        self.losses = 0
+        self.trades = self.wins = self.losses = 0
         self.pnl = 0.0
-        self.windows_seen = 0
-        self.windows_skipped = 0
+        self.windows_seen = self.windows_skipped = 0
         self.edges.clear()
         self.deltas.clear()
         self.trade_profits.clear()
 
     def to_dict(self) -> dict:
-        return {
-            "trades": self.trades,
-            "wins": self.wins,
-            "losses": self.losses,
-            "win_rate": self.win_rate,
-            "pnl": self.pnl,
-            "windows_seen": self.windows_seen,
-            "windows_skipped": self.windows_skipped,
-            "avg_edge": self.avg_edge,
-            "avg_delta": self.avg_delta,
-            "best_trade": self.best_trade,
-            "worst_trade": self.worst_trade,
-        }
+        return {"trades": self.trades, "wins": self.wins, "losses": self.losses,
+                "win_rate": self.win_rate, "pnl": self.pnl,
+                "windows_seen": self.windows_seen, "windows_skipped": self.windows_skipped,
+                "avg_edge": self.avg_edge, "avg_delta": self.avg_delta,
+                "best_trade": self.best_trade, "worst_trade": self.worst_trade}
 
 
 @dataclass
 class TradingStats:
-    """Overall lifetime stats with embedded hourly tracker."""
     total_trades: int = 0
     wins: int = 0
     losses: int = 0
@@ -147,84 +144,88 @@ class TradingStats:
         self.hourly.record_result(-abs(loss), won=False)
 
     def to_dict(self) -> dict:
-        return {
-            "total_trades": self.total_trades,
-            "wins": self.wins,
-            "losses": self.losses,
-            "win_rate": self.win_rate,
-            "pnl": self.total_pnl,
-            "bankroll": self.bankroll,
-        }
+        return {"total_trades": self.total_trades, "wins": self.wins,
+                "losses": self.losses, "win_rate": self.win_rate,
+                "pnl": self.total_pnl, "bankroll": self.bankroll}
 
 
-def kelly_bet_size(
-    true_prob: float,
-    market_price: float,
-    bankroll: float,
-    fraction: float = 0.25,
-    min_bet: float = 1.0,
-    max_bet: float = 25.0,
-) -> float:
-    """Calculate Kelly criterion bet size.
+class VolatilityTracker:
+    """Tracks realized volatility with EMA + momentum direction."""
 
-    Binary market: buy at market_price, win pays $1.
-      b = (1 - market_price) / market_price   (net odds)
-      kelly_f = (b * p - q) / b
+    def __init__(self, alpha=0.3, floor=0.04, cap=0.35, default=0.12, max_history=50):
+        self.alpha, self.floor, self.cap, self.default = alpha, floor, cap, default
+        self._ema_vol: Optional[float] = None
+        self._history: deque = deque(maxlen=max_history)
+        self._recent_directions: deque = deque(maxlen=10)
 
-    Uses fractional Kelly (default 0.25 = quarter Kelly) for safety.
-    """
+    def update(self, window_delta_pct: float):
+        abs_delta = abs(window_delta_pct)
+        self._history.append(window_delta_pct)
+        self._recent_directions.append(1 if window_delta_pct > 0 else -1)
+        if self._ema_vol is None:
+            self._ema_vol = abs_delta
+        else:
+            self._ema_vol = self.alpha * abs_delta + (1 - self.alpha) * self._ema_vol
+
+    @property
+    def current_vol(self) -> float:
+        if self._ema_vol is None:
+            return self.default
+        return max(self.floor, min(self.cap, self._ema_vol))
+
+    @property
+    def momentum_direction(self) -> float:
+        if len(self._recent_directions) < 2:
+            return 0.0
+        return sum(self._recent_directions) / len(self._recent_directions)
+
+    @property
+    def has_data(self) -> bool:
+        return len(self._history) >= 3
+
+
+def kelly_bet_size(true_prob, market_price, bankroll, fraction=0.20, min_bet=5.0, max_bet=30.0, max_bet_pct=0.10):
     if market_price <= 0 or market_price >= 1:
         return 0.0
-
     b = (1.0 - market_price) / market_price
-    q = 1.0 - true_prob
-    kelly_f = (b * true_prob - q) / b
-
+    kelly_f = (b * true_prob - (1.0 - true_prob)) / b
     if kelly_f <= 0:
         return 0.0
-
     bet = bankroll * kelly_f * fraction
-    return max(min(bet, max_bet), min_bet)
+    bet = min(bet, max_bet, bankroll * max_bet_pct)
+    return max(bet, min_bet) if bet >= min_bet else 0.0
 
 
-def estimate_true_probability(
-    btc_delta_pct: float, seconds_remaining: float, vol: float = 0.12
-) -> float:
-    """Estimate true probability using Brownian motion model.
-
-    vol defaults to 0.12 (calibrated static fallback). When the bot has
-    enough recent window data, it passes a realized rolling vol instead,
-    which adapts to the current regime (higher in volatile sessions,
-    lower in trending sessions).
-    """
+def estimate_true_probability(btc_delta_pct, seconds_remaining, vol=0.12):
     time_factor = max(seconds_remaining, 1) / 300
     effective_vol = vol * math.sqrt(time_factor)
-
     if effective_vol == 0:
         return 1.0 if btc_delta_pct > 0 else 0.0
-
     z_score = abs(btc_delta_pct) / effective_vol
     prob = 0.5 * (1 + math.erf(z_score / math.sqrt(2)))
-
     return min(max(prob, 0.01), 0.99)
 
 
-def get_skip_reason(
-    btc_price: float,
-    opening_price: float,
-    up_market_price: float,
-    down_market_price: float,
-    seconds_remaining: float,
-    config: "StrategyConfig" = None,
-    realized_vol: float = None,
-) -> str:
-    """Return why evaluate() returned None, for signal logging.
+def apply_time_decay(edge, seconds_remaining, config):
+    if seconds_remaining >= config.time_decay_start:
+        return edge
+    decay_progress = 1.0 - (seconds_remaining / config.time_decay_start)
+    return edge * max(1.0 - decay_progress * config.time_decay_factor, 0.3)
 
-    Returns one of: "delta_too_small", "prob_below_min", "edge_below_min",
-    "price_out_of_range", or "" (no skip reason — should have traded).
-    "edge_gone_at_market" is set by the caller in bot.py after the live
-    price re-check.
-    """
+
+def apply_momentum_adjustment(edge, btc_delta_pct, vol_tracker, config):
+    if vol_tracker is None or not vol_tracker.has_data:
+        return edge
+    momentum = vol_tracker.momentum_direction
+    direction = 1.0 if btc_delta_pct > 0 else -1.0
+    if momentum * direction > 0.3:
+        return edge + config.momentum_boost
+    if momentum * direction < -0.5:
+        return edge - config.anti_momentum_penalty
+    return edge
+
+
+def get_skip_reason(btc_price, opening_price, up_market_price, down_market_price, seconds_remaining, config=None, realized_vol=None):
     if config is None:
         config = StrategyConfig()
     if opening_price <= 0:
@@ -232,90 +233,60 @@ def get_skip_reason(
     btc_delta_pct = ((btc_price - opening_price) / opening_price) * 100
     if abs(btc_delta_pct) < config.min_btc_delta:
         return "delta_too_small"
-    side = "UP" if btc_delta_pct > 0 else "DOWN"
     market_price = up_market_price if btc_delta_pct > 0 else down_market_price
     if market_price > config.max_price or market_price < config.min_price:
         return "price_out_of_range"
-    vol = realized_vol if realized_vol is not None else 0.12
+    vol = realized_vol if realized_vol is not None else config.vol_default
     true_prob = estimate_true_probability(btc_delta_pct, seconds_remaining, vol=vol)
     if true_prob < config.min_prob:
         return "prob_below_min"
-    edge = true_prob - market_price
-    if edge < config.min_edge:
+    if true_prob - market_price < config.min_edge:
         return "edge_below_min"
     return ""
 
 
-def evaluate(
-    btc_price: float,
-    opening_price: float,
-    up_market_price: float,
-    down_market_price: float,
-    seconds_remaining: float,
-    bankroll: float = 100.0,
-    config: StrategyConfig = None,
-    realized_vol: float = None,
-) -> Optional[TradeSignal]:
-    """Evaluate whether to enter a trade.
-
-    Two-layer filter:
-      1. Model probability must exceed min_prob (default 80%)
-      2. Edge (prob - market_price) must exceed min_edge (default 5%)
-
-    realized_vol: rolling std dev of recent window closing deltas.
-    When None, falls back to the hardcoded 0.12 default.
-    """
+def evaluate(btc_price, opening_price, up_market_price, down_market_price, seconds_remaining, bankroll=100.0, config=None, realized_vol=None, vol_tracker=None):
     if config is None:
         config = StrategyConfig()
-
-    if seconds_remaining > config.entry_window_start:
-        return None
-    if seconds_remaining < config.entry_window_end:
+    if seconds_remaining > config.entry_window_start or seconds_remaining < config.entry_window_end:
         return None
     if opening_price <= 0:
         return None
-
     btc_delta_pct = ((btc_price - opening_price) / opening_price) * 100
-
     if abs(btc_delta_pct) < config.min_btc_delta:
         return None
-
     side = "UP" if btc_delta_pct > 0 else "DOWN"
     market_price = up_market_price if btc_delta_pct > 0 else down_market_price
-
     if market_price > config.max_price or market_price < config.min_price:
         return None
-
-    vol = realized_vol if realized_vol is not None else 0.12
+    if realized_vol is not None:
+        vol = realized_vol
+    elif vol_tracker is not None and vol_tracker.has_data:
+        vol = vol_tracker.current_vol
+    else:
+        vol = config.vol_default
+    vol = max(config.vol_floor, min(config.vol_cap, vol))
     true_prob = estimate_true_probability(btc_delta_pct, seconds_remaining, vol=vol)
-
-    # Filter 1: Model must be confident enough
     if true_prob < config.min_prob:
         return None
-
-    # Filter 2: Must have real edge over market price
-    edge = true_prob - market_price
-    if edge < config.min_edge:
+    raw_edge = true_prob - market_price
+    if raw_edge < config.min_edge:
         return None
+    adjusted_edge = apply_time_decay(raw_edge, seconds_remaining, config)
+    adjusted_edge = apply_momentum_adjustment(adjusted_edge, btc_delta_pct, vol_tracker, config)
+    if adjusted_edge < config.min_edge * 0.5:
+        return None
+    bet_size = kelly_bet_size(true_prob, market_price, bankroll, config.kelly_fraction, config.min_bet, config.max_bet, config.max_bet_pct)
+    if bet_size <= 0:
+        return None
+    return TradeSignal(side=side, confidence=min(adjusted_edge / 0.10, 1.0), btc_delta_pct=btc_delta_pct, market_price=market_price, edge=adjusted_edge, true_prob=true_prob, seconds_remaining=seconds_remaining, kelly_size=bet_size)
 
-    bet_size = kelly_bet_size(
-        true_prob=true_prob,
-        market_price=market_price,
-        bankroll=bankroll,
-        fraction=config.kelly_fraction,
-        min_bet=config.min_bet,
-        max_bet=config.max_bet,
-    )
 
-    confidence = min(edge / 0.10, 1.0)
+def get_conservative_config():
+    return StrategyConfig(min_edge=0.06, min_prob=0.82, min_btc_delta=0.08, kelly_fraction=0.15, max_bet=20.0, max_bet_pct=0.06, entry_window_end=15)
 
-    return TradeSignal(
-        side=side,
-        confidence=confidence,
-        btc_delta_pct=btc_delta_pct,
-        market_price=market_price,
-        edge=edge,
-        true_prob=true_prob,
-        seconds_remaining=seconds_remaining,
-        kelly_size=bet_size,
-    )
+def get_balanced_config():
+    return StrategyConfig()
+
+def get_aggressive_config():
+    return StrategyConfig(min_edge=0.03, min_prob=0.72, min_btc_delta=0.04, kelly_fraction=0.30, max_bet=50.0, max_bet_pct=0.15, max_price=0.95, min_price=0.35, entry_window_start=270, entry_window_end=5)

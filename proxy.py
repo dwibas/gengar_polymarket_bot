@@ -1,9 +1,9 @@
 """
-Proxy setup — routes all requests traffic through a SOCKS5 proxy (e.g. Tor).
+Proxy setup — routes CLOB trading traffic through a SOCKS5 proxy (e.g. Tor).
 
 Call `apply_proxy()` once at startup, before any HTTP calls are made.
-This patches the default requests session so that ALL libraries using
-requests (including py_clob_client) automatically go through the proxy.
+This patches httpx so that py_clob_client_v2 (which uses httpx internally)
+automatically routes through the proxy.
 
 For Tor, call `ensure_tor()` to auto-generate a torrc that pins exit nodes
 to Polymarket-friendly countries and (re)start Tor with it.
@@ -255,7 +255,7 @@ def apply_proxy(proxy_url: str) -> None:
         return
 
     # ── 1. httpx monkey-patch (CLOB / trading) ────────────────
-    # py_clob_client constructs httpx.Client() internally. Patching __init__
+    # py_clob_client_v2 constructs httpx.Client() internally. Patching __init__
     # ensures every Client gets the proxy even if it was already imported.
     try:
         import httpx
